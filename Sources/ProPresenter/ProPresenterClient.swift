@@ -123,10 +123,10 @@ public final class ProPresenterClient {
 		var baseURL: URL
 		var path: String
 	}
-	
+
 	public nonisolated
 	static let defaultPort = 50001
-	
+
 	public nonisolated
 	static let defaultHost = "localhost"
 
@@ -222,7 +222,7 @@ public final class ProPresenterClient {
 						activePlaylist = playlist
 					case .announcementActiveTimeline:
 						break
-					case .captureStatus(let status):
+					case let .captureStatus(status):
 						captureStatus = status
 					case .lookCurrent:
 						break
