@@ -3,114 +3,6 @@ import OSLog
 
 private let logger = Logger(subsystem: "swift-propresenter", category: "client")
 
-public enum Update: Decodable {
-	public struct UnrecognizedURLError: Swift.Error {
-		var url: String
-	}
-
-	case announcementActiveTimeline(Any)
-//	case audioPlaylist/{id}Updates(Any)
-	case captureStatus(CaptureStatus)
-//	case library/{id}(Any)
-	case lookCurrent(Any)
-	case mediaPlaylists(Any)
-//	case mediaPlaylist/{id}Updates(Any)
-	case mediaPlaylistActive(Any)
-	case mediaPlaylistFocused(Any)
-	case messages(Any)
-	case activePlaylist(ActivePlaylist)
-	case presentationCurrent(Any)
-	case presentationSlideIndex(Any)
-	case presentationActiveTimeline(Any)
-	case presentationFocusedTimeline(Any)
-	case stageMessage(Any)
-	case statusLayers(Any)
-	case statusStageScreens(Any)
-	case statusAudienceScreens(Any)
-	case statusScreens(Any)
-	case statusSlide(Any)
-	case timers([Timer])
-	case timersCurrent(Any)
-	case timerSystemTime(Date)
-	case timerVideoCountdown(String)
-//	case transport/{layer}Time(Any)
-//	case transport/{layer}Current(Any)
-
-	public init(from decoder: Decoder) throws {
-		let container = try decoder.container(keyedBy: CodingKeys.self)
-
-		let url = try container.decode(String.self, forKey: .url)
-
-		switch url {
-		case "announcement/active/timeline":
-			throw UnrecognizedURLError(url: url)
-//		case "audio/playlist/{id}/updates":
-//			throw UnrecognizedURLError(url: url)
-		case "capture/status":
-			// {"url":"capture/status","data":{"status":"active","capture_time":"0:00:00","status_text":"Active"}}
-			// {"url":"capture/status","data":{"status":"active","capture_time":"0:00:20","status_text":"Active"}}
-			// {"url":"capture/status","data":{"status":"inactive","capture_time":"0:00:21","status_text":""}}
-
-			self = try .captureStatus(container.decode(CaptureStatus.self, forKey: .data))
-//		case "library/{id}":
-//			throw UnrecognizedURLError(url: url)
-		case "look/current":
-			throw UnrecognizedURLError(url: url)
-		case "media/playlists":
-			throw UnrecognizedURLError(url: url)
-//		case "media/playlist/{id}/updates":
-//			throw UnrecognizedURLError(url: url)
-		case "media/playlist/active":
-			throw UnrecognizedURLError(url: url)
-		case "media/playlist/focused":
-			throw UnrecognizedURLError(url: url)
-		case "messages":
-			throw UnrecognizedURLError(url: url)
-		case "playlist/active":
-			self = try .activePlaylist(container.decode(ActivePlaylist.self, forKey: .data))
-		case "presentation/current":
-			throw UnrecognizedURLError(url: url)
-		case "presentation/slide_index":
-			throw UnrecognizedURLError(url: url)
-		case "presentation/active/timeline":
-			throw UnrecognizedURLError(url: url)
-		case "presentation/focused/timeline":
-			throw UnrecognizedURLError(url: url)
-		case "stage/message":
-			throw UnrecognizedURLError(url: url)
-		case "status/layers":
-			throw UnrecognizedURLError(url: url)
-		case "status/stage_screens":
-			throw UnrecognizedURLError(url: url)
-		case "status/audience_screens":
-			throw UnrecognizedURLError(url: url)
-		case "status/screens":
-			throw UnrecognizedURLError(url: url)
-		case "status/slide":
-			throw UnrecognizedURLError(url: url)
-		case "timers":
-			self = try .timers(container.decode([Timer].self, forKey: .data))
-		case "timers/current":
-			throw UnrecognizedURLError(url: url)
-		case "timer/system_time":
-			self = try .timerSystemTime(Date(timeIntervalSince1970: container.decode(Double.self, forKey: .data)))
-		case "timer/video_countdown":
-			self = try .timerVideoCountdown(container.decode(String.self, forKey: .data))
-//		case "transport/{layer}/time":
-//			throw UnrecognizedURLError(url: url)
-//		case "transport/{layer}/current":
-//			throw UnrecognizedURLError(url: url)
-		default:
-			throw UnrecognizedURLError(url: url)
-		}
-	}
-
-	private enum CodingKeys: String, CodingKey {
-		case url
-		case data
-	}
-}
-
 public struct StatusError: Swift.Error {
 	public var status: Int
 	public var body: String?
@@ -124,23 +16,24 @@ public final class ProPresenterClient {
 		var path: String
 	}
 
-	public nonisolated
-	static let defaultPort = 50001
+	public nonisolated static let defaultPort = 50001
 
-	public nonisolated
-	static let defaultHost = "localhost"
+	public nonisolated static let defaultHost = "localhost"
 
-	public nonisolated
-	static let defaultBaseURL = URL(string: "http://localhost:50001")!
+	public nonisolated static let defaultBaseURL = URL(string: "http://localhost:50001")!
 
 	public var baseURL: URL
-	let urlSession = URLSession.shared
+	let urlSession: URLSession
 
 	let decoder = JSONDecoder()
 	let encoder = JSONEncoder()
 
 	public init(baseURL: URL = ProPresenterClient.defaultBaseURL) {
 		self.baseURL = baseURL
+
+		let configuration = URLSessionConfiguration.default
+		configuration.waitsForConnectivity = true
+		self.urlSession = URLSession(configuration: configuration)
 
 		decoder.keyDecodingStrategy = .convertFromSnakeCase
 
@@ -156,6 +49,7 @@ public final class ProPresenterClient {
 	public var watchStatus: WatchStatus = .waiting
 	public var timers: [Timer] = []
 	public var activePlaylist: ActivePlaylist?
+	public var presentationCurrent: CurrentPresentation?
 	public var captureStatus: CaptureStatus?
 
 	private func url(for path: String) throws -> URL {
@@ -173,29 +67,29 @@ public final class ProPresenterClient {
 			request.httpMethod = "POST"
 			request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 			request.httpBody = try JSONSerialization.data(withJSONObject: [
-				"announcement/active/timeline",
+				//				"announcement/active/timeline",
 //				"audio/playlist/{id}/updates",
 				"capture/status",
 //				"library/{id}",
-				"look/current",
-				"media/playlists",
+//				"look/current",
+//				"media/playlists",
 //				"media/playlist/{id}/updates",
-				"media/playlist/active",
-				"media/playlist/focused",
-				"messages",
+//				"media/playlist/active",
+//				"media/playlist/focused",
+//				"messages",
 				"playlist/active",
 				"presentation/current",
-				"presentation/slide_index",
-				"presentation/active/timeline",
-				"presentation/focused/timeline",
-				"stage/message",
-				"status/layers",
-				"status/stage_screens",
-				"status/audience_screens",
-				"status/screens",
-				"status/slide",
+//				"presentation/slide_index",
+//				"presentation/active/timeline",
+//				"presentation/focused/timeline",
+//				"stage/message",
+//				"status/layers",
+//				"status/stage_screens",
+//				"status/audience_screens",
+//				"status/screens",
+//				"status/slide",
 				"timers",
-				"timers/current",
+//				"timers/current",
 				"timer/system_time",
 //				"timer/video_countdown",
 //				"transport/{layer}/time",
@@ -210,10 +104,11 @@ public final class ProPresenterClient {
 				packet.append(byte)
 				guard packet.suffix(4) == [0x0D, 0x0A, 0x0D, 0x0A] else { continue }
 
-				logger.debug("received packet: \(String(bytes: packet, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid string")")
+//				logger.debug("received packet: \(String(bytes: packet, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid string")")
 
 				do {
 					let update = try decoder.decode(Update.self, from: packet)
+//					print(update)
 
 					switch update {
 					case let .timers(timers):
@@ -234,8 +129,8 @@ public final class ProPresenterClient {
 						break
 					case .messages:
 						break
-					case .presentationCurrent:
-						break
+					case let .presentationCurrent(current):
+						presentationCurrent = current
 					case .presentationSlideIndex:
 						break
 					case .presentationActiveTimeline:
@@ -262,6 +157,7 @@ public final class ProPresenterClient {
 						break
 					}
 				} catch {
+					logger.debug("received packet: \(String(bytes: packet, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid string")")
 					logger.error("failed to parse update: \(error)")
 				}
 
