@@ -1,4 +1,4 @@
-import Foundation
+public import struct Foundation.TimeInterval
 
 enum TimerAction: CaseIterable {
 	case start

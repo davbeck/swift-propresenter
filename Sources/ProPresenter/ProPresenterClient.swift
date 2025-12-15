@@ -1,4 +1,4 @@
-import Foundation
+public import struct Foundation.URL
 import OSLog
 
 private let logger = Logger(subsystem: "swift-propresenter", category: "client")

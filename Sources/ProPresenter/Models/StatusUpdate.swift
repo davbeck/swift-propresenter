@@ -1,4 +1,4 @@
-import Foundation
+public import struct Foundation.Date
 
 public enum Update: Decodable, Equatable {
 	public struct UnrecognizedURLError: Swift.Error {
