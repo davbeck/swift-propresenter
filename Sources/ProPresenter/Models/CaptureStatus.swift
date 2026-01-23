@@ -1,4 +1,4 @@
-public struct CaptureStatus: Decodable, Equatable {
+public struct CaptureStatus: Equatable {
 	public enum Status: String, Decodable, Equatable {
 		case inactive
 		case active
@@ -7,7 +7,15 @@ public struct CaptureStatus: Decodable, Equatable {
 
 	public var status: Status
 
-	var captureTime: String // 0:00:21
+	public var captureTime: String // 0:00:21
 
-	var statusText: String
+	public var statusText: String
+
+	public init(status: Status, captureTime: String, statusText: String) {
+		self.status = status
+		self.captureTime = captureTime
+		self.statusText = statusText
+	}
 }
+
+extension CaptureStatus: Decodable {}
