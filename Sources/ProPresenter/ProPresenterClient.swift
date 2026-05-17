@@ -32,7 +32,6 @@ public final class ProPresenterClient {
 		self.baseURL = baseURL
 
 		let configuration = URLSessionConfiguration.default
-		configuration.waitsForConnectivity = true
 		self.urlSession = URLSession(configuration: configuration)
 
 		decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -60,8 +59,22 @@ public final class ProPresenterClient {
 		return url
 	}
 
-	public func watchUpdates() async {
+	public func watchUpdates(retryDelay: Duration = .seconds(5)) async {
+		while !Task.isCancelled {
+			await watchUpdatesUntilDisconnected()
+
+			do {
+				try await Task.sleep(for: retryDelay)
+			} catch {
+				return
+			}
+		}
+	}
+
+	private func watchUpdatesUntilDisconnected() async {
 		do {
+			watchStatus = .waiting
+
 			let url = try url(for: "v1/status/updates")
 			var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: .infinity)
 			request.httpMethod = "POST"
@@ -168,13 +181,6 @@ public final class ProPresenterClient {
 		} catch {
 			logger.error("watch failed: \(error)")
 			watchStatus = .failed(error)
-		}
-
-		do {
-			try await Task.sleep(for: .seconds(30))
-			await watchUpdates()
-		} catch {
-			// cancelled
 		}
 	}
 
