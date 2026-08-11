@@ -1,11 +1,30 @@
+public import struct Foundation.Date
 public import struct Foundation.URL
+public import class Foundation.URLSession
 import OSLog
 
 private let logger = Logger(subsystem: "swift-propresenter", category: "client")
 
-public struct StatusError: Swift.Error {
+public struct StatusError: Swift.Error, Equatable, Sendable {
 	public var status: Int
 	public var body: String?
+
+	public init(status: Int, body: String? = nil) {
+		self.status = status
+		self.body = body
+	}
+}
+
+public struct InvalidHTTPResponseError: Swift.Error, Equatable, Sendable {
+	public init() {}
+}
+
+public struct InvalidAPIVersionError: Swift.Error, Equatable, Sendable {
+	public var apiVersion: String
+
+	public init(apiVersion: String) {
+		self.apiVersion = apiVersion
+	}
 }
 
 @MainActor
@@ -22,21 +41,49 @@ public final class ProPresenterClient {
 
 	public nonisolated static let defaultBaseURL = URL(string: "http://localhost:50001")!
 
-	public var baseURL: URL
-	let urlSession: URLSession
+	public var baseURL: URL {
+		didSet {
+			guard baseURL != oldValue else { return }
+
+			endpointGeneration &+= 1
+			cachedAPIVersion = nil
+			apiVersion = nil
+			activeStreamTask?.cancel()
+			activeSleepTask?.cancel()
+			clearObservedState()
+		}
+	}
+
+	let httpClient: ProPresenterHTTPClient
+	let sleep: @Sendable (Duration) async throws -> Void
 
 	let decoder = JSONDecoder()
 	let encoder = JSONEncoder()
 
-	public init(baseURL: URL = ProPresenterClient.defaultBaseURL) {
-		self.baseURL = baseURL
-
+	public convenience init(baseURL: URL = ProPresenterClient.defaultBaseURL) {
 		let configuration = URLSessionConfiguration.default
-		self.urlSession = URLSession(configuration: configuration)
+		self.init(baseURL: baseURL, httpClient: .urlSession(URLSession(configuration: configuration)))
+	}
+
+	public convenience init(baseURL: URL = ProPresenterClient.defaultBaseURL, urlSession: URLSession) {
+		self.init(baseURL: baseURL, httpClient: .urlSession(urlSession))
+	}
+
+	init(
+		baseURL: URL,
+		httpClient: ProPresenterHTTPClient,
+		sleep: @escaping @Sendable (Duration) async throws -> Void = { duration in
+			try await ContinuousClock().sleep(for: duration)
+		}
+	) {
+		self.baseURL = baseURL
+		self.httpClient = httpClient
+		self.sleep = sleep
 
 		decoder.keyDecodingStrategy = .convertFromSnakeCase
 
 		encoder.keyEncodingStrategy = .convertToSnakeCase
+		encoder.outputFormatting = .withoutEscapingSlashes
 	}
 
 	public enum WatchStatus {
@@ -45,13 +92,42 @@ public final class ProPresenterClient {
 		case failed(Swift.Error)
 	}
 
+	public enum StatusSubscription: String, CaseIterable, Sendable {
+		case captureStatus = "capture/status"
+		case activePlaylist = "playlist/active"
+		case currentPresentation = "presentation/current"
+		case timers
+		case systemTime = "timer/system_time"
+	}
+
 	public var watchStatus: WatchStatus = .waiting
 	public var timers: [Timer] = []
 	public var activePlaylist: ActivePlaylist?
 	public var presentationCurrent: CurrentPresentation?
 	public var captureStatus: CaptureStatus?
+	public var systemTime: Date?
+	public private(set) var apiVersion: String?
 
-	private func url(for path: String) throws -> URL {
+	private struct Version: Decodable {
+		var apiVersion: String
+	}
+
+	private enum WatchAttemptResult {
+		case cancelled
+		case disconnected(receivedUpdate: Bool)
+		case failed
+	}
+
+	private var watchGeneration = 0
+	private var endpointGeneration = 0
+	private var streamGeneration = 0
+	private var sleepGeneration = 0
+	private var activeStreamTask: Task<WatchAttemptResult, Never>?
+	private var activeSleepTask: Task<Bool, Never>?
+	private var cachedAPIVersion: (baseURL: URL, version: String)?
+
+	private func url(for path: String, relativeTo baseURL: URL? = nil) throws -> URL {
+		let baseURL = baseURL ?? self.baseURL
 		guard
 			let url = URL(string: path, relativeTo: baseURL)
 		else { throw InvalidURLError(baseURL: baseURL, path: path) }
@@ -59,128 +135,315 @@ public final class ProPresenterClient {
 		return url
 	}
 
-	public func watchUpdates(retryDelay: Duration = .seconds(5)) async {
-		while !Task.isCancelled {
-			await watchUpdatesUntilDisconnected()
+	public func watchUpdates(
+		subscriptions: [StatusSubscription] = StatusSubscription.allCases,
+		retryDelay: Duration = .seconds(1),
+		maximumRetryDelay: Duration = .seconds(30)
+	) async {
+		watchGeneration &+= 1
+		let watchGeneration = watchGeneration
+		activeStreamTask?.cancel()
+		activeSleepTask?.cancel()
 
-			do {
-				try await Task.sleep(for: retryDelay)
-			} catch {
+		let initialRetryDelay = max(retryDelay, .zero)
+		let maximumRetryDelay = max(maximumRetryDelay, initialRetryDelay)
+		var nextRetryDelay = initialRetryDelay
+
+		while !Task.isCancelled, watchGeneration == self.watchGeneration {
+			let baseURL = baseURL
+			let endpointGeneration = endpointGeneration
+			streamGeneration &+= 1
+			let streamGeneration = streamGeneration
+			let streamTask = Task { @MainActor [weak self] in
+				guard let self else { return WatchAttemptResult.cancelled }
+				return await watchUpdatesUntilDisconnected(
+					baseURL: baseURL,
+					endpointGeneration: endpointGeneration,
+					watchGeneration: watchGeneration,
+					subscriptions: subscriptions
+				)
+			}
+			activeStreamTask = streamTask
+
+			let result = await withTaskCancellationHandler {
+				await streamTask.value
+			} onCancel: {
+				streamTask.cancel()
+			}
+			if streamGeneration == self.streamGeneration {
+				activeStreamTask = nil
+			}
+
+			guard !Task.isCancelled, watchGeneration == self.watchGeneration else { return }
+			guard endpointGeneration == self.endpointGeneration else {
+				nextRetryDelay = initialRetryDelay
+				continue
+			}
+
+			let shouldResetBackoff: Bool
+			switch result {
+			case .cancelled:
 				return
+			case let .disconnected(receivedUpdate):
+				watchStatus = .waiting
+				shouldResetBackoff = receivedUpdate
+			case .failed:
+				shouldResetBackoff = false
+			}
+
+			if shouldResetBackoff {
+				nextRetryDelay = initialRetryDelay
+			}
+
+			sleepGeneration &+= 1
+			let sleepGeneration = sleepGeneration
+			let sleep = sleep
+			let retryDelay = nextRetryDelay
+			let sleepTask = Task {
+				do {
+					try await sleep(retryDelay)
+					return true
+				} catch {
+					return false
+				}
+			}
+			activeSleepTask = sleepTask
+			let didSleep = await withTaskCancellationHandler {
+				await sleepTask.value
+			} onCancel: {
+				sleepTask.cancel()
+			}
+			if sleepGeneration == self.sleepGeneration {
+				activeSleepTask = nil
+			}
+
+			guard !Task.isCancelled, watchGeneration == self.watchGeneration else { return }
+			guard endpointGeneration == self.endpointGeneration else {
+				nextRetryDelay = initialRetryDelay
+				continue
+			}
+			guard didSleep else { return }
+
+			if !shouldResetBackoff {
+				nextRetryDelay = min(nextRetryDelay + nextRetryDelay, maximumRetryDelay)
 			}
 		}
 	}
 
-	private func watchUpdatesUntilDisconnected() async {
+	private func watchUpdatesUntilDisconnected(
+		baseURL: URL,
+		endpointGeneration: Int,
+		watchGeneration: Int,
+		subscriptions: [StatusSubscription]
+	) async -> WatchAttemptResult {
 		do {
+			guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+				return .cancelled
+			}
 			watchStatus = .waiting
 
-			let url = try url(for: "v1/status/updates")
+			let apiVersion = try await resolveAPIVersion(
+				relativeTo: baseURL,
+				endpointGeneration: endpointGeneration,
+				useCache: false
+			)
+			try Task.checkCancellation()
+			guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+				return .cancelled
+			}
+
+			let url = try url(for: "\(apiVersion)/status/updates", relativeTo: baseURL)
 			var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: .infinity)
 			request.httpMethod = "POST"
 			request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-			request.httpBody = try JSONSerialization.data(withJSONObject: [
-				//				"announcement/active/timeline",
-//				"audio/playlist/{id}/updates",
-				"capture/status",
-//				"library/{id}",
-//				"look/current",
-//				"media/playlists",
-//				"media/playlist/{id}/updates",
-//				"media/playlist/active",
-//				"media/playlist/focused",
-//				"messages",
-				"playlist/active",
-				"presentation/current",
-//				"presentation/slide_index",
-//				"presentation/active/timeline",
-//				"presentation/focused/timeline",
-//				"stage/message",
-//				"status/layers",
-//				"status/stage_screens",
-//				"status/audience_screens",
-//				"status/screens",
-//				"status/slide",
-				"timers",
-//				"timers/current",
-				"timer/system_time",
-//				"timer/video_countdown",
-//				"transport/{layer}/time",
-//				"transport/{layer}/current",
-			])
+			request.httpBody = try encoder.encode(subscriptions.map(\.rawValue))
 
-			let (bytes, _) = try await urlSession.bytes(for: request)
+			let (bytes, response) = try await httpClient.bytes(request)
+			try validate(response)
+			try Task.checkCancellation()
+			guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+				return .cancelled
+			}
 			watchStatus = .watching
 
 			var packet = Data()
+			var receivedUpdate = false
 			for try await byte in bytes {
-				packet.append(byte)
-				guard packet.suffix(4) == [0x0D, 0x0A, 0x0D, 0x0A] else { continue }
-
-//				logger.debug("received packet: \(String(bytes: packet, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid string")")
-
-				do {
-					let update = try decoder.decode(Update.self, from: packet)
-//					print(update)
-
-					switch update {
-					case let .timers(timers):
-						self.timers = timers
-					case let .activePlaylist(playlist):
-						activePlaylist = playlist
-					case .announcementActiveTimeline:
-						break
-					case let .captureStatus(status):
-						captureStatus = status
-					case .lookCurrent:
-						break
-					case .mediaPlaylists:
-						break
-					case .mediaPlaylistActive:
-						break
-					case .mediaPlaylistFocused:
-						break
-					case .messages:
-						break
-					case let .presentationCurrent(current):
-						presentationCurrent = current
-					case .presentationSlideIndex:
-						break
-					case .presentationActiveTimeline:
-						break
-					case .presentationFocusedTimeline:
-						break
-					case .stageMessage:
-						break
-					case .statusLayers:
-						break
-					case .statusStageScreens:
-						break
-					case .statusAudienceScreens:
-						break
-					case .statusScreens:
-						break
-					case .statusSlide:
-						break
-					case .timersCurrent:
-						break
-					case .timerSystemTime:
-						break
-					case .timerVideoCountdown:
-						break
-					}
-				} catch {
-					logger.debug("received packet: \(String(bytes: packet, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid string")")
-					logger.error("failed to parse update: \(error)")
+				try Task.checkCancellation()
+				guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+					return .cancelled
 				}
 
+				packet.append(byte)
+				let delimiterLength: Int
+				if packet.suffix(4) == [0x0D, 0x0A, 0x0D, 0x0A] {
+					delimiterLength = 4
+				} else if packet.suffix(2) == [0x0A, 0x0A] {
+					delimiterLength = 2
+				} else {
+					continue
+				}
+
+				let updateData = Data(packet.dropLast(delimiterLength))
 				packet.removeAll(keepingCapacity: true)
+				guard !updateData.isEmpty else { continue }
+
+				do {
+					let update = try decoder.decode(Update.self, from: updateData)
+					apply(update)
+					receivedUpdate = true
+				} catch {
+					logger.debug("received packet: \(String(bytes: updateData, encoding: .utf8) ?? "invalid string")")
+					logger.error("failed to parse update: \(error)")
+				}
 			}
 
+			guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+				return .cancelled
+			}
+			clearObservedState(for: subscriptions)
 			watchStatus = .waiting
+			return .disconnected(receivedUpdate: receivedUpdate)
 		} catch {
+			guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+				return .cancelled
+			}
+			clearObservedState(for: subscriptions)
+			guard !Task.isCancelled else {
+				watchStatus = .waiting
+				return .cancelled
+			}
 			logger.error("watch failed: \(error)")
 			watchStatus = .failed(error)
+			return .failed
+		}
+	}
+
+	private func isCurrent(endpointGeneration: Int, watchGeneration: Int) -> Bool {
+		endpointGeneration == self.endpointGeneration && watchGeneration == self.watchGeneration
+	}
+
+	private func resolveAPIVersion(
+		relativeTo baseURL: URL,
+		endpointGeneration: Int,
+		useCache: Bool = true
+	) async throws -> String {
+		if useCache, let cachedAPIVersion, cachedAPIVersion.baseURL == baseURL {
+			return cachedAPIVersion.version
+		}
+
+		let url = try url(for: "version", relativeTo: baseURL)
+		let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+		let (data, response) = try await httpClient.data(request)
+		try validate(response, body: data)
+		let versionResponse = try decoder.decode(Version.self, from: data)
+		let apiVersion = versionResponse.apiVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+		let numericVersion = apiVersion.dropFirst()
+		guard
+			apiVersion.first == "v",
+			!numericVersion.isEmpty,
+			numericVersion.utf8.allSatisfy({ (0x30 ... 0x39).contains($0) })
+		else { throw InvalidAPIVersionError(apiVersion: versionResponse.apiVersion) }
+
+		try Task.checkCancellation()
+		guard endpointGeneration == self.endpointGeneration, baseURL == self.baseURL else {
+			throw CancellationError()
+		}
+		cachedAPIVersion = (baseURL, apiVersion)
+		self.apiVersion = apiVersion
+		return apiVersion
+	}
+
+	private func validate(_ response: URLResponse, body: Data? = nil) throws {
+		guard let response = response as? HTTPURLResponse else {
+			throw InvalidHTTPResponseError()
+		}
+		guard (200 ..< 300).contains(response.statusCode) else {
+			throw StatusError(
+				status: response.statusCode,
+				body: body.flatMap { String(bytes: $0, encoding: .utf8) }
+			)
+		}
+	}
+
+	private func clearObservedState() {
+		watchStatus = .waiting
+		clearObservedState(for: StatusSubscription.allCases)
+	}
+
+	private func clearObservedState(for subscriptions: [StatusSubscription]) {
+		for subscription in subscriptions {
+			switch subscription {
+			case .captureStatus:
+				if captureStatus != nil {
+					captureStatus = nil
+				}
+			case .activePlaylist:
+				if activePlaylist != nil {
+					activePlaylist = nil
+				}
+			case .currentPresentation:
+				if presentationCurrent != nil {
+					presentationCurrent = nil
+				}
+			case .timers:
+				if !timers.isEmpty {
+					timers = []
+				}
+			case .systemTime:
+				if systemTime != nil {
+					systemTime = nil
+				}
+			}
+		}
+	}
+
+	private func apply(_ update: Update) {
+		switch update {
+		case let .timers(timers):
+			self.timers = timers
+		case let .activePlaylist(playlist):
+			activePlaylist = playlist
+		case .announcementActiveTimeline:
+			break
+		case let .captureStatus(status):
+			captureStatus = status
+		case .lookCurrent:
+			break
+		case .mediaPlaylists:
+			break
+		case .mediaPlaylistActive:
+			break
+		case .mediaPlaylistFocused:
+			break
+		case .messages:
+			break
+		case let .presentationCurrent(current):
+			presentationCurrent = current
+		case .presentationSlideIndex:
+			break
+		case .presentationActiveTimeline:
+			break
+		case .presentationFocusedTimeline:
+			break
+		case .stageMessage:
+			break
+		case .statusLayers:
+			break
+		case .statusStageScreens:
+			break
+		case .statusAudienceScreens:
+			break
+		case .statusScreens:
+			break
+		case .statusSlide:
+			break
+		case .timersCurrent:
+			break
+		case let .timerSystemTime(systemTime):
+			self.systemTime = systemTime
+		case .timerVideoCountdown:
+			break
 		}
 	}
 
@@ -188,8 +451,6 @@ public final class ProPresenterClient {
 		case get
 		case put
 	}
-
-	private var currentGets: [String: Any] = [:]
 
 	func fetch<Output: Decodable>(_ method: Method, path: String, _ input: some Encodable) async throws -> Output {
 		let inputData = try encoder.encode(input)
@@ -217,19 +478,54 @@ public final class ProPresenterClient {
 			request.setValue("application/json", forHTTPHeaderField: "content-type")
 		}
 
-		let (data, response) = try await urlSession.data(for: request)
-		if let response = response as? HTTPURLResponse, response.statusCode >= 300 {
-			logger.error("\(method.rawValue) \(path) \(response.statusCode): \(String(bytes: data, encoding: .utf8) ?? data.description)")
-			throw StatusError(status: response.statusCode, body: String(bytes: data, encoding: .utf8))
+		let (data, response) = try await httpClient.data(request)
+		do {
+			try validate(response, body: data)
+		} catch {
+			let status = (response as? HTTPURLResponse)?.statusCode.description ?? "invalid response"
+			logger.error("\(method.rawValue) \(path) \(status): \(String(bytes: data, encoding: .utf8) ?? data.description)")
+			throw error
 		}
 
 		return data
 	}
 
+	private func versionedPath(_ path: String) async throws -> String {
+		let baseURL = baseURL
+		let endpointGeneration = endpointGeneration
+		let apiVersion = try await resolveAPIVersion(relativeTo: baseURL, endpointGeneration: endpointGeneration)
+		try Task.checkCancellation()
+		guard endpointGeneration == self.endpointGeneration, baseURL == self.baseURL else {
+			throw CancellationError()
+		}
+		return "\(apiVersion)/\(path)"
+	}
+
+	private func fetchVersioned<Output: Decodable>(
+		_ method: Method = .get,
+		path: String,
+		body: Data? = nil
+	) async throws -> Output {
+		try await fetch(method, path: versionedPath(path), body: body)
+	}
+
+	private func fetchVersioned<Output: Decodable>(
+		_ method: Method,
+		path: String,
+		_ input: some Encodable
+	) async throws -> Output {
+		let inputData = try encoder.encode(input)
+		return try await fetchVersioned(method, path: path, body: inputData)
+	}
+
+	private func fetchVersionedData(_ method: Method = .get, path: String, body: Data? = nil) async throws -> Data {
+		try await fetchData(method, path: versionedPath(path), body: body)
+	}
+
 	// MARK: - Playlists
 
 	func getPlaylists() async throws -> [PlaylistReference] {
-		try await fetch(path: "v1/playlists")
+		try await fetchVersioned(path: "playlists")
 	}
 
 	func getPlaylist(_ id: ProPresenterID) async throws -> Playlist {
@@ -237,11 +533,11 @@ public final class ProPresenterClient {
 	}
 
 	func getPlaylist(id: UUID) async throws -> Playlist {
-		try await fetch(path: "v1/playlist/\(id)")
+		try await fetchVersioned(path: "playlist/\(id)")
 	}
 
 	func triggerPlaylist(playlistID: UUID, itemID: String) async throws {
-		_ = try await fetchData(path: "v1/trigger/playlist/\(playlistID)/\(itemID)/0")
+		_ = try await fetchVersionedData(path: "trigger/playlist/\(playlistID)/\(itemID)/0")
 	}
 
 	// MARK: - Timers
@@ -251,7 +547,7 @@ public final class ProPresenterClient {
 	}
 
 	func getTimer(id: UUID) async throws -> Timer {
-		try await fetch(path: "v1/timer/\(id)")
+		try await fetchVersioned(path: "timer/\(id)")
 	}
 
 	func startTimer(_ id: ProPresenterID) async throws {
@@ -259,7 +555,7 @@ public final class ProPresenterClient {
 	}
 
 	func startTimer(id: UUID) async throws {
-		_ = try await fetchData(path: "v1/timer/\(id)/start")
+		_ = try await fetchVersionedData(path: "timer/\(id)/start")
 	}
 
 	func stopTimer(_ id: ProPresenterID) async throws {
@@ -267,7 +563,7 @@ public final class ProPresenterClient {
 	}
 
 	func stopTimer(id: UUID) async throws {
-		_ = try await fetchData(path: "v1/timer/\(id)/stop")
+		_ = try await fetchVersionedData(path: "timer/\(id)/stop")
 	}
 
 	func resetTimer(_ id: ProPresenterID) async throws {
@@ -275,11 +571,11 @@ public final class ProPresenterClient {
 	}
 
 	func resetTimer(id: UUID) async throws {
-		_ = try await fetchData(path: "v1/timer/\(id)/reset")
+		_ = try await fetchVersionedData(path: "timer/\(id)/reset")
 	}
 
 	func updateTimer(_ timer: Timer) async throws -> Timer {
-		let output: Timer = try await fetch(.put, path: "v1/timer/\(timer.id.uuid)", timer)
+		let output: Timer = try await fetchVersioned(.put, path: "timer/\(timer.id.uuid)", timer)
 		return output
 	}
 
@@ -290,16 +586,16 @@ public final class ProPresenterClient {
 	}
 
 	func triggerPresentation(id: UUID) async throws {
-		_ = try await fetchData(path: "v1/presentation/\(id)/trigger")
+		_ = try await fetchVersionedData(path: "presentation/\(id)/trigger")
 	}
 
 	// MARK: - Capture
 
 	func startCaputure() async throws {
-		_ = try await fetchData(path: "v1/capture/start")
+		_ = try await fetchVersionedData(path: "capture/start")
 	}
 
 	func stopCaputure() async throws {
-		_ = try await fetchData(path: "v1/capture/stop")
+		_ = try await fetchVersionedData(path: "capture/stop")
 	}
 }
