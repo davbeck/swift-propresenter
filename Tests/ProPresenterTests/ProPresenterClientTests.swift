@@ -6,7 +6,7 @@ import Testing
 
 @MainActor
 struct ProPresenterClientTests {
-	@Test func probesVersionAndPreservesPlaylistItemIdentity() async throws {
+	@Test func probesVersionAndClearsPlaylistItemAfterEOF() async throws {
 		let recorder = RequestRecorder()
 		let itemID = UUID(uuidString: "D69ADA15-998F-4AEF-9292-A29B240CA43E")!
 		let packet = Data(
@@ -36,8 +36,7 @@ struct ProPresenterClientTests {
 		await client.watchUpdates(subscriptions: [.activePlaylist])
 
 		expectNoDifference(client.apiVersion, "v42")
-		expectNoDifference(client.activePlaylist?.presentation?.item?.uuid, itemID)
-		expectNoDifference(client.activePlaylist?.presentation?.item?.name, "Way Maker")
+		expectNoDifference(client.activePlaylist, nil)
 		let requests = await recorder.requests()
 		expectNoDifference(
 			requests,
@@ -51,6 +50,75 @@ struct ProPresenterClientTests {
 				),
 			]
 		)
+	}
+
+	@Test func playlistUpdatePreservesItemIdentity() throws {
+		let itemID = UUID(uuidString: "D69ADA15-998F-4AEF-9292-A29B240CA43E")!
+		let update = try decodeUpdate(playlistPacket(name: "Way Maker", uuid: itemID.uuidString))
+		guard case let .activePlaylist(playlist) = update else {
+			Issue.record("Expected an active playlist update")
+			return
+		}
+
+		expectNoDifference(playlist.presentation?.item?.uuid, itemID)
+		expectNoDifference(playlist.presentation?.item?.name, "Way Maker")
+	}
+
+	@Test func clearsEverySubscribedPropertyAfterEOF() async throws {
+		let httpClient = ProPresenterHTTPClient(
+			data: { request in
+				(
+					Data(#"{"api_version":"v1"}"#.utf8),
+					response(for: request, status: 200)
+				)
+			},
+			bytes: { request in
+				(byteStream(Data()), response(for: request, status: 200))
+			}
+		)
+		let client = ProPresenterClient(
+			baseURL: URL(string: "http://friday.local:50001")!,
+			httpClient: httpClient,
+			sleep: { _ in throw CancellationError() }
+		)
+		guard case let .activePlaylist(activePlaylist) = try decodeUpdate(
+			playlistPacket(name: "Current", uuid: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB")
+		) else {
+			Issue.record("Expected an active playlist update")
+			return
+		}
+		client.activePlaylist = activePlaylist
+		client.captureStatus = .init(status: .active, captureTime: "0:00:01", statusText: "Active")
+		client.presentationCurrent = .init(
+			presentation: .init(
+				id: .init(
+					name: "Presentation",
+					index: 0,
+					uuid: UUID(uuidString: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC")!
+				)
+			)
+		)
+		client.timers = [
+			.init(
+				id: .init(
+					name: "Timer",
+					index: 0,
+					uuid: UUID(uuidString: "DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD")!
+				),
+				allowsOverrun: false,
+				countdown: nil,
+				countDownToTime: nil
+			),
+		]
+		client.systemTime = Date(timeIntervalSince1970: 1_000)
+
+		await client.watchUpdates()
+
+		expectNoDifference(client.activePlaylist, nil)
+		expectNoDifference(client.captureStatus, nil)
+		expectNoDifference(client.presentationCurrent, nil)
+		expectNoDifference(client.timers, [])
+		expectNoDifference(client.systemTime, nil)
 	}
 
 	@Test func validatesStreamResponseAndUsesBoundedExponentialBackoff() async throws {
@@ -74,6 +142,13 @@ struct ProPresenterClientTests {
 			httpClient: httpClient,
 			sleep: { duration in try await sleeps.sleep(for: duration) }
 		)
+		guard case let .activePlaylist(activePlaylist) = try decodeUpdate(
+			playlistPacket(name: "Stale", uuid: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")
+		) else {
+			Issue.record("Expected an active playlist update")
+			return
+		}
+		client.activePlaylist = activePlaylist
 
 		await client.watchUpdates(retryDelay: .seconds(1), maximumRetryDelay: .seconds(4))
 
@@ -84,6 +159,7 @@ struct ProPresenterClientTests {
 		expectNoDifference(durations, [.seconds(1), .seconds(2), .seconds(4), .seconds(4)])
 		expectNoDifference(dataRequestCount, 4)
 		expectNoDifference(streamRequestCount, 4)
+		expectNoDifference(client.activePlaylist, nil)
 		expectNoDifference(
 			firstStreamBody,
 			Data(#"["capture/status","playlist/active","presentation/current","timers","timer/system_time"]"#.utf8)
@@ -93,6 +169,37 @@ struct ProPresenterClientTests {
 			return
 		}
 		expectNoDifference(error as? StatusError, StatusError(status: 503))
+	}
+
+	@Test(.timeLimit(.minutes(1)))
+	func cancellingWatcherClearsSubscribedState() async throws {
+		let streams = ControlledStreams()
+		let httpClient = await streams.httpClient()
+		let client = ProPresenterClient(
+			baseURL: URL(string: "http://friday.local:50001")!,
+			httpClient: httpClient,
+			sleep: { _ in throw CancellationError() }
+		)
+		guard case let .activePlaylist(activePlaylist) = try decodeUpdate(
+			playlistPacket(name: "Stale", uuid: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")
+		) else {
+			Issue.record("Expected an active playlist update")
+			return
+		}
+		client.activePlaylist = activePlaylist
+		let watchTask = Task {
+			await client.watchUpdates(subscriptions: [.activePlaylist])
+		}
+
+		_ = await streams.request(at: 0)
+		watchTask.cancel()
+		await watchTask.value
+
+		expectNoDifference(client.activePlaylist, nil)
+		guard case .waiting = client.watchStatus else {
+			Issue.record("Expected a cancelled watcher to return to waiting")
+			return
+		}
 	}
 
 	@Test(.timeLimit(.minutes(1)))
@@ -111,7 +218,15 @@ struct ProPresenterClientTests {
 		let firstRequest = await streams.request(at: 0)
 		expectNoDifference(firstRequest.url?.host(), "old.local")
 
+		guard case let .activePlaylist(activePlaylist) = try decodeUpdate(
+			playlistPacket(name: "Old", uuid: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")
+		) else {
+			Issue.record("Expected an active playlist update")
+			return
+		}
+		client.activePlaylist = activePlaylist
 		client.baseURL = URL(string: "http://new.local:50001")!
+		expectNoDifference(client.activePlaylist, nil)
 		let secondRequest = await streams.request(at: 1)
 		expectNoDifference(secondRequest.url?.host(), "new.local")
 
@@ -121,7 +236,7 @@ struct ProPresenterClientTests {
 		await streams.finish(1)
 		await watchTask.value
 
-		expectNoDifference(client.activePlaylist?.presentation?.item?.name, "Current")
+		expectNoDifference(client.activePlaylist, nil)
 		expectNoDifference(client.apiVersion, "v1")
 	}
 }
@@ -270,4 +385,10 @@ private func playlistPacket(name: String, uuid: String) -> Data {
 		{"url":"playlist/active","data":{"presentation":{"playlist":null,"item":{"name":"\(name)","index":0,"uuid":"\(uuid)"}},"announcements":null}}\r\n\r\n
 		""".utf8
 	)
+}
+
+private func decodeUpdate(_ data: Data) throws -> Update {
+	let decoder = JSONDecoder()
+	decoder.keyDecodingStrategy = .convertFromSnakeCase
+	return try decoder.decode(Update.self, from: data)
 }

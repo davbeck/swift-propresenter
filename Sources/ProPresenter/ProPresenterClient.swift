@@ -1,3 +1,4 @@
+public import struct Foundation.Date
 public import struct Foundation.URL
 public import class Foundation.URLSession
 import OSLog
@@ -104,6 +105,7 @@ public final class ProPresenterClient {
 	public var activePlaylist: ActivePlaylist?
 	public var presentationCurrent: CurrentPresentation?
 	public var captureStatus: CaptureStatus?
+	public var systemTime: Date?
 	public private(set) var apiVersion: String?
 
 	private struct Version: Decodable {
@@ -299,10 +301,16 @@ public final class ProPresenterClient {
 			guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
 				return .cancelled
 			}
+			clearObservedState(for: subscriptions)
 			watchStatus = .waiting
 			return .disconnected(receivedUpdate: receivedUpdate)
 		} catch {
-			guard !Task.isCancelled, isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+			guard isCurrent(endpointGeneration: endpointGeneration, watchGeneration: watchGeneration) else {
+				return .cancelled
+			}
+			clearObservedState(for: subscriptions)
+			guard !Task.isCancelled else {
+				watchStatus = .waiting
 				return .cancelled
 			}
 			logger.error("watch failed: \(error)")
@@ -360,10 +368,34 @@ public final class ProPresenterClient {
 
 	private func clearObservedState() {
 		watchStatus = .waiting
-		timers = []
-		activePlaylist = nil
-		presentationCurrent = nil
-		captureStatus = nil
+		clearObservedState(for: StatusSubscription.allCases)
+	}
+
+	private func clearObservedState(for subscriptions: [StatusSubscription]) {
+		for subscription in subscriptions {
+			switch subscription {
+			case .captureStatus:
+				if captureStatus != nil {
+					captureStatus = nil
+				}
+			case .activePlaylist:
+				if activePlaylist != nil {
+					activePlaylist = nil
+				}
+			case .currentPresentation:
+				if presentationCurrent != nil {
+					presentationCurrent = nil
+				}
+			case .timers:
+				if !timers.isEmpty {
+					timers = []
+				}
+			case .systemTime:
+				if systemTime != nil {
+					systemTime = nil
+				}
+			}
+		}
 	}
 
 	private func apply(_ update: Update) {
@@ -408,8 +440,8 @@ public final class ProPresenterClient {
 			break
 		case .timersCurrent:
 			break
-		case .timerSystemTime:
-			break
+		case let .timerSystemTime(systemTime):
+			self.systemTime = systemTime
 		case .timerVideoCountdown:
 			break
 		}
