@@ -13,6 +13,7 @@ let package = Package(
 		),
 	],
 	dependencies: [
+		.package(url: "https://github.com/pointfreeco/swift-custom-dump", from: "1.0.0"),
 	],
 	targets: [
 		.target(
@@ -30,7 +31,10 @@ let package = Package(
 		),
 		.testTarget(
 			name: "ProPresenterTests",
-			dependencies: ["ProPresenter"]
+			dependencies: [
+				"ProPresenter",
+				.product(name: "CustomDump", package: "swift-custom-dump"),
+			]
 		),
 	]
 )
