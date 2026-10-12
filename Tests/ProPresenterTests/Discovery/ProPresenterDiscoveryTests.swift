@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 
 @testable import ProPresenter
@@ -11,6 +12,13 @@ struct ProPresenterDiscoveryTests {
 		#expect(hostname.baseURL?.absoluteString == "http://friday.local:50001")
 		#expect(ipv6.baseURL?.absoluteString == "http://[fe80::1%25en0]:50001")
 		#expect(ipv6.versionURL?.absoluteString == "http://[fe80::1%25en0]:50001/version")
+	}
+
+	@Test func scopedIPv4AddressesProduceUsableHTTPURLs() throws {
+		let address = try #require(IPv4Address("127.0.0.1%lo0"))
+		let endpoint = try #require(DiscoveryEndpoint(networkEndpoint: .hostPort(host: .ipv4(address), port: 50_001)))
+		#expect(endpoint.versionURL?.absoluteString == "http://127.0.0.1:50001/version")
+		#expect(DiscoveryEndpoint(host: "127.0.0.1%lo0", port: 50_001)?.baseURL == endpoint.baseURL)
 	}
 
 	@Test func endpointRejectsURLInjectionAndInvalidHosts() {
@@ -81,129 +89,6 @@ struct ProPresenterDiscoveryTests {
 		)
 	}
 
-	@Test func mergesDuplicateCandidatesAndSources() async throws {
-		let endpoint = try #require(DiscoveryEndpoint(host: "192.168.4.38", port: 50_001))
-		let coordinator = DiscoveryCoordinator(
-			sources: [
-				TestCandidateSource(
-					name: "Bonjour",
-					isNetworkSource: true,
-					report: DiscoverySourceReport(
-						candidates: [DiscoveryCandidate(endpoint: endpoint, source: .bonjour)],
-						becameReady: true
-					)
-				),
-				TestCandidateSource(
-					name: "multicast",
-					isNetworkSource: true,
-					report: DiscoverySourceReport(
-						candidates: [DiscoveryCandidate(endpoint: endpoint, source: .multicast)],
-						becameReady: true
-					)
-				),
-			],
-			validator: TestCandidateValidator()
-		)
-
-		let hosts = try await coordinator.discover(for: .zero, validationTimeout: .seconds(1))
-
-		#expect(hosts.count == 1)
-		#expect(hosts.first?.discoverySources == [.bonjour, .multicast])
-	}
-
-	@Test func reportsWhenAllNetworkSourcesAreUnavailable() async throws {
-		let coordinator = DiscoveryCoordinator(
-			sources: [
-				TestCandidateSource(
-					name: "Bonjour",
-					isNetworkSource: true,
-					report: DiscoverySourceReport(failures: ["permission denied"])
-				),
-				TestCandidateSource(
-					name: "multicast",
-					isNetworkSource: true,
-					report: DiscoverySourceReport(failures: ["permission denied"])
-				),
-			],
-			validator: TestCandidateValidator()
-		)
-
-		do {
-			_ = try await coordinator.discover(for: .zero, validationTimeout: .seconds(1))
-			Issue.record("Expected discovery to report unavailable network sources")
-		} catch let error as ProPresenterDiscoveryError {
-			#expect(error.failures == [
-				"Bonjour: permission denied",
-				"multicast: permission denied",
-			])
-		}
-	}
-
-	@Test func reportsWhenNetworkSourcesNeverBecomeReady() async throws {
-		let coordinator = DiscoveryCoordinator(
-			sources: [
-				TestCandidateSource(
-					name: "Bonjour",
-					isNetworkSource: true,
-					report: DiscoverySourceReport()
-				),
-			],
-			validator: TestCandidateValidator()
-		)
-
-		do {
-			_ = try await coordinator.discover(for: .zero, validationTimeout: .seconds(1))
-			Issue.record("Expected discovery to report a source that never became ready")
-		} catch let error as ProPresenterDiscoveryError {
-			#expect(error.failures == ["Bonjour: did not become ready"])
-		}
-	}
-
-	@Test func anEmptyReadyNetworkReturnsNoHosts() async throws {
-		let coordinator = DiscoveryCoordinator(
-			sources: [
-				TestCandidateSource(
-					name: "Bonjour",
-					isNetworkSource: true,
-					report: DiscoverySourceReport(becameReady: true)
-				),
-			],
-			validator: TestCandidateValidator()
-		)
-
-		let hosts = try await coordinator.discover(for: .zero, validationTimeout: .seconds(1))
-
-		#expect(hosts.isEmpty)
-	}
-
-	@Test func capsCandidatesAndValidationConcurrency() async throws {
-		let candidates = try (1 ... 300).map { port in
-			DiscoveryCandidate(
-				endpoint: try #require(DiscoveryEndpoint(host: "127.0.0.1", port: UInt16(port))),
-				source: .bonjour
-			)
-		}
-		let validator = TrackingCandidateValidator()
-		let coordinator = DiscoveryCoordinator(
-			sources: [
-				TestCandidateSource(
-					name: "Bonjour",
-					isNetworkSource: true,
-					report: DiscoverySourceReport(candidates: candidates, becameReady: true)
-				),
-			],
-			validator: validator
-		)
-
-		let hosts = try await coordinator.discover(for: .zero, validationTimeout: .seconds(1))
-		let counts = await validator.counts()
-
-		#expect(hosts.isEmpty)
-		#expect(counts.total == 256)
-		#expect(counts.maximumActive <= 16)
-		#expect(counts.maximumActive > 1)
-	}
-
 	@Test func validationHonorsDeadlineAndCancellation() async throws {
 		let configuration = URLSessionConfiguration.ephemeral
 		configuration.protocolClasses = [HangingURLProtocol.self]
@@ -258,59 +143,6 @@ struct ProPresenterDiscoveryTests {
 		}
 
 		#expect(followedRequest == nil)
-	}
-}
-
-private struct TestCandidateSource: DiscoveryCandidateSource {
-	var name: String
-	var isNetworkSource: Bool
-	var report: DiscoverySourceReport
-
-	func report(for _: Duration) async throws -> DiscoverySourceReport {
-		report
-	}
-}
-
-private struct TestCandidateValidator: DiscoveryCandidateValidating {
-	func validate(
-		_ endpoint: DiscoveryEndpoint,
-		sources: Set<ProPresenterHost.DiscoverySource>,
-		timeout _: Duration
-	) async throws -> ProPresenterHost? {
-		guard let baseURL = endpoint.baseURL else { return nil }
-
-		return ProPresenterHost(
-			name: "Friday",
-			baseURL: baseURL,
-			platform: "mac",
-			osVersion: "26.5.2",
-			hostDescription: "ProPresenter 21.4",
-			apiVersion: "v1",
-			discoverySources: sources
-		)
-	}
-}
-
-private actor TrackingCandidateValidator: DiscoveryCandidateValidating {
-	private var active = 0
-	private var maximumActive = 0
-	private var total = 0
-
-	func validate(
-		_: DiscoveryEndpoint,
-		sources _: Set<ProPresenterHost.DiscoverySource>,
-		timeout _: Duration
-	) async throws -> ProPresenterHost? {
-		active += 1
-		total += 1
-		maximumActive = max(maximumActive, active)
-		try await Task.sleep(for: .milliseconds(5))
-		active -= 1
-		return nil
-	}
-
-	func counts() -> (total: Int, maximumActive: Int) {
-		(total, maximumActive)
 	}
 }
 

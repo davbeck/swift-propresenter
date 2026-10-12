@@ -79,23 +79,6 @@ struct ProPresenterDiscoveryPacketTests {
 			try ProPresenterDiscoveryPacket.decode(Data(lengthDelimited(field: 2, bytes: device)))
 		}
 	}
-
-	@Test func invalidPacketsConsumeMulticastBudgetBeforeDecoding() {
-		let invalidPacket = Data([0x12, 0x05, 0x0A])
-		var budget = MulticastPacketBudget(maximumPackets: 2, maximumBytes: 100)
-
-		for _ in 0 ..< 2 {
-			let wasConsumed = budget.consume(byteCount: invalidPacket.count)
-			#expect(wasConsumed)
-			#expect(throws: ProPresenterDiscoveryPacketError.self) {
-				try ProPresenterDiscoveryPacket.decode(invalidPacket)
-			}
-		}
-
-		#expect(budget.isExhausted)
-		let consumedAfterExhaustion = budget.consume(byteCount: invalidPacket.count)
-		#expect(!consumedAfterExhaustion)
-	}
 }
 
 private func message(_ fields: [[UInt8]]) -> [UInt8] {

@@ -5,7 +5,7 @@ import PackageDescription
 
 let package = Package(
 	name: "ProPresenter",
-	platforms: [.macOS(.v15)],
+	platforms: [.macOS(.v26)],
 	products: [
 		.library(
 			name: "ProPresenter",
