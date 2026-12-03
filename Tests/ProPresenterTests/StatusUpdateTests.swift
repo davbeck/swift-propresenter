@@ -40,7 +40,7 @@ struct StatusUpdateTests {
 				  }
 				],
 				"has_timeline": false,
-				"presentation_path": "/Users/davbeck/Library/Application Support/RenewedVision/ProPresenter/UserWorkspaces/ProPresenter/Libraries/Sample 1/Countdown.pro",
+				"presentation_path": "/Fixtures/Countdown.pro",
 				"destination": "presentation",
 				"arrangements": [
 				  {
@@ -97,7 +97,7 @@ struct StatusUpdateTests {
 //							),
 //						],
 //						hasTimeline: false,
-//						presentationPath: "/Users/davbeck/Library/Application Support/RenewedVision/ProPresenter/UserWorkspaces/ProPresenter/Libraries/Sample 1/Countdown.pro",
+//						presentationPath: "/Fixtures/Countdown.pro",
 //						destination: .presentation,
 //						currentArrangement: "",
 //						fieldType: "standard",
